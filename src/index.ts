@@ -19,7 +19,7 @@ app.get("/", (c) => {
 		name: "qwen-cli-worker",
 		version: "1.0.0",
 		description: "Alibaba Qwen models via OAuth, providing an OpenAI-compatible API endpoint.",
-		documentation: "https://github.com/kushaldotdev/gemini-cli-openai-compatable-api-multiaccount-supported",
+		documentation: "https://github.com/kushaldotdev/qwen-cli-openai-compatable-api-multiaccount-supported",
 		status: "operational"
 	});
 });

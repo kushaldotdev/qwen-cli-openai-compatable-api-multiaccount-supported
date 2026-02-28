@@ -1,4 +1,4 @@
-# .dockerignore for Gemini CLI OpenAI Worker
+# .dockerignore for Qwen CLI OpenAI Worker
 # Optimizes Docker build by excluding unnecessary files
 
 # Dependencies

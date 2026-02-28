@@ -59,14 +59,14 @@ The file looks like this (see `qwen_oauth_creds.example.json`):
 }
 ```
 
-> **Important:** The `resource_url` field is Qwen-specific (not present in Google/Gemini credentials). The worker uses this to construct the correct API endpoint: `https://{resource_url}/v1/chat/completions`.
+> **Important:** The `resource_url` field is Qwen-specific (not present in Qwen credentials). The worker uses this to construct the correct API endpoint: `https://{resource_url}/v1/chat/completions`.
 
 ---
 
 ### Step 2: Clone & Install
 
 ```bash
-git clone https://github.com/kushaldotdev/gemini-cli-openai-compatable-api-multiaccount-supported .
+git clone https://github.com/kushaldotdev/qwen-cli-openai-compatable-api-multiaccount-supported .
 npm install
 ```
 
