@@ -1,0 +1,9 @@
+{
+	"model": "coder-model",
+	"messages": [
+		{
+			"role": "user",
+			"content": "hi"
+		}
+	]
+}

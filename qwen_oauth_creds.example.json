@@ -1,0 +1,7 @@
+{
+	"access_token": "YOUR_ACCESS_TOKEN_FROM_QWEN_CLI",
+	"token_type": "Bearer",
+	"refresh_token": "YOUR_REFRESH_TOKEN_FROM_QWEN_CLI",
+	"resource_url": "portal.qwen.ai",
+	"expiry_date": 9999999999999
+}

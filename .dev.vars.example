@@ -1,0 +1,12 @@
+# Required: Qwen OAuth credentials format
+# Single account format (from ~/.qwen/oauth_creds.json)
+QWEN_SERVICE_ACCOUNT={"access_token":"YOUR_ACCESS_TOKEN","refresh_token":"YOUR_REFRESH_TOKEN","resource_url":"portal.qwen.ai","expiry_date":9999999999999}
+
+# Multi-account (array format for load balancing)
+# QWEN_SERVICE_ACCOUNT=[{"access_token":"...","refresh_token":"...","resource_url":"...","expiry_date":1772230339552}, {"access_token":"...","refresh_token":"...","resource_url":"...","expiry_date":1772230339553}]
+
+# Required to activate multi-account rotation
+# ENABLE_MULTI_ACCOUNT=true
+
+# Optional: Protect the worker endpoint with a custom API key (clients must send Authorization: Bearer sk-your-secret-key)
+# OPENAI_API_KEY=sk-your-secret-key

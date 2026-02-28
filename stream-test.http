@@ -1,0 +1,47 @@
+### Non-streaming chat completion
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Hello! How are you?"
+    }
+  ],
+  "stream": false
+}
+
+###
+
+### Streaming chat completion
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Tell me a short story."
+    }
+  ],
+  "stream": true
+}
+
+###
+
+### Default (no stream parameter)
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is 2 + 2?"
+    }
+  ]
+}

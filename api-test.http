@@ -1,0 +1,223 @@
+### List all available models
+GET http://localhost:8787/v1/models
+Content-Type: application/json
+
+###
+
+### Check KV token cache status
+GET http://localhost:8787/v1/debug/cache
+Content-Type: application/json
+
+###
+
+### Clear token cache (force refresh on next request)
+POST http://localhost:8787/v1/debug/cache/clear
+Content-Type: application/json
+
+###
+
+### Basic chat completion (coder-model = Qwen 3.5 Plus)
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Hello! Tell me about yourself."
+    }
+  ]
+}
+
+###
+
+### Chat with system prompt
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a helpful coding assistant. Always provide clear, concise explanations."
+    },
+    {
+      "role": "user",
+      "content": "Explain what TypeScript generics are in simple terms."
+    }
+  ]
+}
+
+###
+
+### Multi-turn conversation
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is the capital of Japan?"
+    },
+    {
+      "role": "assistant",
+      "content": "The capital of Japan is Tokyo."
+    },
+    {
+      "role": "user",
+      "content": "What is its population?"
+    }
+  ]
+}
+
+###
+
+### Coding request
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Write a TypeScript function that debounces another function."
+    }
+  ]
+}
+
+###
+
+### Vision request — coder-model supports vision (image URL)
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Describe what you see in this image."
+        },
+        {
+          "type": "image_url",
+          "image_url": {
+            "url": "https://upload.wikimedia.org/wikipedia/commons/thumb/d/dd/Gfp-wisconsin-madison-the-nature-boardwalk.jpg/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+            "detail": "high"
+          }
+        }
+      ]
+    }
+  ]
+}
+
+###
+
+### Error handling — unknown model ID falls back to coder-model
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "unknown-model-name",
+  "messages": [
+    {
+      "role": "user",
+      "content": "This should fall back to coder-model automatically."
+    }
+  ]
+}
+
+###
+
+### Error handling — empty messages array (should return 400)
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": []
+}
+
+###
+
+### Tool calling — function definition passthrough
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "What is the weather in Tokyo?"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a location",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "location": {
+              "type": "string",
+              "description": "City name"
+            }
+          },
+          "required": ["location"]
+        }
+      }
+    }
+  ],
+  "tool_choice": "auto"
+}
+
+###
+
+### Streaming
+POST http://localhost:8787/v1/chat/completions
+Content-Type: application/json
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Write a short poem about the ocean."
+    }
+  ],
+  "stream": true
+}
+
+###
+
+### Production worker — list models
+GET https://qwen-cli-worker.YOUR_SUBDOMAIN.workers.dev/v1/models
+Content-Type: application/json
+Authorization: Bearer YOUR_OPENAI_API_KEY
+
+###
+
+### Production worker — chat completion
+POST https://qwen-cli-worker.YOUR_SUBDOMAIN.workers.dev/v1/chat/completions
+Content-Type: application/json
+Authorization: Bearer YOUR_OPENAI_API_KEY
+
+{
+  "model": "coder-model",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Hello from production!"
+    }
+  ]
+}
