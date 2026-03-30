@@ -22,3 +22,8 @@ port = 8787             # Port for local development server
 # wrangler.toml (wrangler v3.88.0^)
 [observability.logs]
 enabled = true
+
+# --- Cron Triggers ---
+# Run once a day at midnight UTC to keep refresh tokens alive
+[triggers]
+crons = ["0 0 * * *"]

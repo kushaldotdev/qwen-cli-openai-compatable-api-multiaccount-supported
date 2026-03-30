@@ -5,6 +5,8 @@ import { prettyJSON } from "hono/pretty-json";
 import { OpenAIRoute } from "./routes/openai";
 import { DebugRoute } from "./routes/debug";
 import { openAIApiKeyAuth } from "./middlewares/auth";
+import { AuthManager } from "./auth";
+import { Env } from "./types";
 
 const app = new Hono();
 
@@ -43,4 +45,12 @@ app.notFound((c) => {
 	);
 });
 
-export default app;
+export default {
+	fetch: app.fetch,
+	// Cron trigger handler to keep refresh tokens alive
+	scheduled: async (event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
+		console.log(`Cron triggered at ${new Date(event.scheduledTime).toISOString()}`);
+		const authManager = new AuthManager(env);
+		await authManager.keepAliveAllAccounts();
+	}
+};

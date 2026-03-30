@@ -3,6 +3,7 @@ import {
 	QWEN_OAUTH_CLIENT_ID,
 	QWEN_OAUTH_REFRESH_URL,
 	TOKEN_BUFFER_TIME,
+	KV_REFRESH_TOKEN_TTL_SECONDS,
 	KV_TOKEN_KEY,
 	KV_ACCOUNT_ROTATION_KEY,
 	KV_ACCOUNT_HEALTH_PREFIX
@@ -22,6 +23,7 @@ interface CachedTokenData {
 	expiry_date: number;
 	cached_at: number;
 	account_index?: number;
+	refresh_token?: string;
 }
 
 interface TokenCacheInfo {
@@ -30,6 +32,7 @@ interface TokenCacheInfo {
 	expires_at?: string;
 	time_until_expiry_seconds?: number;
 	is_expired?: boolean;
+	refresh_token_persisted?: boolean;
 	message?: string;
 	error?: string;
 }
@@ -311,6 +314,12 @@ export class AuthManager {
 				if (cachedToken) {
 					cachedTokenData = cachedToken as CachedTokenData;
 					console.log(`Found cached token for account ${this.currentAccountIndex} (${accountId})`);
+					
+					// IMPORTANT: Always restore the refresh token from KV if present, even if access token is expired,
+					// because the KV refresh token is the most up-to-date one.
+					if (cachedTokenData.refresh_token) {
+						this.accounts[this.currentAccountIndex].refresh_token = cachedTokenData.refresh_token;
+					}
 				}
 			} catch (kvError) {
 				console.log("No cached token found in KV storage or KV error:", kvError);
@@ -334,7 +343,12 @@ export class AuthManager {
 				console.log(
 					`Original token for account ${this.currentAccountIndex} is valid for ${Math.floor(timeUntilExpiry / 1000)} more seconds`
 				);
-				await this.cacheTokenInKV(oauth2Creds.access_token, oauth2Creds.expiry_date, this.currentAccountIndex);
+				await this.cacheTokenInKV(
+					oauth2Creds.access_token, 
+					oauth2Creds.expiry_date, 
+					this.currentAccountIndex, 
+					oauth2Creds.refresh_token
+				);
 				return;
 			}
 
@@ -401,13 +415,18 @@ export class AuthManager {
 		console.log(`Token refreshed successfully for account ${accountIndex}`);
 		console.log(`New token expires in ${refreshData.expires_in} seconds`);
 
-		await this.cacheTokenInKV(refreshData.access_token, expiryTime, accountIndex);
+		await this.cacheTokenInKV(refreshData.access_token, expiryTime, accountIndex, refreshData.refresh_token);
 	}
 
 	/**
-	 * Cache the access token in KV storage.
+	 * Cache the access token and refresh token in KV storage.
 	 */
-	private async cacheTokenInKV(accessToken: string, expiryDate: number, accountIndex: number): Promise<void> {
+	private async cacheTokenInKV(
+		accessToken: string,
+		expiryDate: number,
+		accountIndex: number,
+		refreshToken?: string
+	): Promise<void> {
 		try {
 			const accountId = this.accountIds[accountIndex];
 			const cacheKey = `${KV_TOKEN_KEY}_${accountId}`;
@@ -419,7 +438,15 @@ export class AuthManager {
 				account_index: accountIndex
 			};
 
-			const ttlSeconds = Math.floor((expiryDate - Date.now()) / 1000) - 300; // 5 minutes buffer
+			if (refreshToken) {
+				tokenData.refresh_token = refreshToken;
+			}
+
+			// If we have a refresh token, we want the KV entry to live for 30 days
+			// so the refresh token isn't lost during idle periods. 
+			// Otherwise use the access token expiry.
+			const accessTokenTtl = Math.floor((expiryDate - Date.now()) / 1000) - 300; // 5 minutes buffer
+			const ttlSeconds = refreshToken ? KV_REFRESH_TOKEN_TTL_SECONDS : accessTokenTtl;
 
 			if (ttlSeconds > 0) {
 				await this.env.QWEN_CLI_KV.put(cacheKey, JSON.stringify(tokenData), {
@@ -429,7 +456,7 @@ export class AuthManager {
 					`Token cached in KV storage for account ${accountIndex} (${accountId}) with TTL of ${ttlSeconds} seconds`
 				);
 			} else {
-				console.log("Token expires too soon, not caching in KV");
+				console.log("Token expires too soon and no refresh token provided, not caching in KV");
 			}
 		} catch (kvError) {
 			console.error("Failed to cache token in KV storage:", kvError);
@@ -469,7 +496,8 @@ export class AuthManager {
 					cached_at: new Date(tokenData.cached_at).toISOString(),
 					expires_at: new Date(tokenData.expiry_date).toISOString(),
 					time_until_expiry_seconds: Math.floor(timeUntilExpiry / 1000),
-					is_expired: timeUntilExpiry < 0
+					is_expired: timeUntilExpiry < 0,
+					refresh_token_persisted: !!tokenData.refresh_token
 				};
 			}
 			return { cached: false, message: "No token found in cache" };
@@ -519,5 +547,38 @@ export class AuthManager {
 	 */
 	public isMultiAccount(): boolean {
 		return this.isMultiAccountMode;
+	}
+
+	/**
+	 * Forced loop to refresh and cache tokens for all accounts.
+	 * Used by cron triggers to keep refresh tokens alive.
+	 */
+	public async keepAliveAllAccounts(): Promise<void> {
+		if (this.accounts.length === 0) {
+			await this.loadAccounts();
+		}
+
+		console.log(`Running keep-alive for ${this.accounts.length} accounts...`);
+		
+		for (let i = 0; i < this.accounts.length; i++) {
+			try {
+				// Restore refresh token from KV if available, since env var might be stale
+				const accountId = this.accountIds[i];
+				const cacheKey = `${KV_TOKEN_KEY}_${accountId}`;
+				try {
+					const cachedToken = await this.env.QWEN_CLI_KV.get(cacheKey, "json");
+					if (cachedToken && (cachedToken as CachedTokenData).refresh_token) {
+						this.accounts[i].refresh_token = (cachedToken as CachedTokenData).refresh_token as string;
+					}
+				} catch (e) {
+					// Ignore KV errors here
+				}
+
+				const currentRefreshToken = this.accounts[i].refresh_token;
+				await this.refreshAndCacheToken(currentRefreshToken, i);
+			} catch (error) {
+				console.error(`Failed to keep-alive account ${i}:`, error);
+			}
+		}
 	}
 }
