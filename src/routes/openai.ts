@@ -89,20 +89,17 @@ async function fetchWithRotation(authManager: AuthManager, reqBody: ChatCompleti
 
 		// 429 Rate Limit Handling Strategy
 		if ((response.status === 429 || response.status === 503) && authManager.isMultiAccount()) {
-			console.log(`Rate limit hit on account ${authManager.getCurrentAccountIndex()}. Rotating...`);
+			console.log(`Rate limit hit on account ${authManager.getCurrentAccountIndex()}.`);
 			await authManager.markAccountRateLimited(authManager.getCurrentAccountIndex());
-			attempts++;
-
-			try {
-				// If this succeeds, it updates the index. The next loop iteration will call initializeAuth using the new index.
-				await authManager.rotateToNextAccount();
-				console.log(`Successfully rotated. Retrying request...`);
-				continue;
-			} catch {
-				// No more accounts available
-				console.warn(`All accounts rate limited. Returning 429.`);
+			
+			if (attempts === MULTI_ACCOUNT_CONFIG.MAX_ACCOUNT_RETRY_ATTEMPTS - 1) {
+				console.warn(`Max retries reached. Returning 429.`);
 				return response;
 			}
+			
+			attempts++;
+			console.log(`Retrying request...`);
+			continue;
 		}
 
 		// 401 Unauthorized Handling Strategy (Token expired mid-flight)
@@ -230,6 +227,20 @@ OpenAIRoute.post("/chat/completions", async (c) => {
 	} catch (error: unknown) {
 		console.error("Chat completion error:", error);
 		const errorMessage = error instanceof Error ? error.message : String(error);
+
+		if (errorMessage.includes("All accounts are rate-limited")) {
+			return c.json(
+				{
+					error: {
+						message: "All configured Qwen accounts are currently rate-limited. Please wait 60 seconds and try again.",
+						type: "rate_limit_error",
+						param: null,
+						code: "rate_limit_exceeded"
+					}
+				},
+				429
+			);
+		}
 
 		return c.json(
 			{

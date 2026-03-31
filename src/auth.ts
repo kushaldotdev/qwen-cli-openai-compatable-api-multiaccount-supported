@@ -5,7 +5,6 @@ import {
 	TOKEN_BUFFER_TIME,
 	KV_REFRESH_TOKEN_TTL_SECONDS,
 	KV_TOKEN_KEY,
-	KV_ACCOUNT_ROTATION_KEY,
 	KV_ACCOUNT_HEALTH_PREFIX
 } from "./config";
 import { MULTI_ACCOUNT_CONFIG } from "./constants";
@@ -37,11 +36,7 @@ interface TokenCacheInfo {
 	error?: string;
 }
 
-interface AccountRotationState {
-	current_index: number;
-	last_rotation: number;
-	total_accounts: number;
-}
+
 
 interface AccountHealthStatus {
 	is_rate_limited: boolean;
@@ -128,40 +123,7 @@ export class AuthManager {
 		}
 	}
 
-	/**
-	 * Gets the current account rotation state from KV storage.
-	 */
-	private async getRotationState(): Promise<AccountRotationState> {
-		try {
-			const state = await this.env.QWEN_CLI_KV.get(KV_ACCOUNT_ROTATION_KEY, "json");
-			if (state) {
-				const parsedState = state as AccountRotationState;
-				if (parsedState.current_index >= this.accounts.length) {
-					parsedState.current_index = 0;
-				}
-				return parsedState;
-			}
-		} catch (error) {
-			console.log("No rotation state found or error:", error);
-		}
 
-		return {
-			current_index: 0,
-			last_rotation: Date.now(),
-			total_accounts: this.accounts.length
-		};
-	}
-
-	/**
-	 * Updates the account rotation state in KV storage.
-	 */
-	private async updateRotationState(state: AccountRotationState): Promise<void> {
-		try {
-			await this.env.QWEN_CLI_KV.put(KV_ACCOUNT_ROTATION_KEY, JSON.stringify(state));
-		} catch (error) {
-			console.error("Failed to update rotation state:", error);
-		}
-	}
 
 	/**
 	 * Gets the health status for a specific account.
@@ -245,9 +207,9 @@ export class AuthManager {
 			return 0; // Single account mode
 		}
 
-		const state = await this.getRotationState();
+		// Pick a random starting index to naturally load balance without KV race conditions
+		let currentIndex = Math.floor(Math.random() * this.accounts.length);
 		let attempts = 0;
-		let currentIndex = state.current_index;
 
 		while (attempts < this.accounts.length) {
 			const isRateLimited = await this.isAccountRateLimited(currentIndex);
@@ -281,14 +243,6 @@ export class AuthManager {
 		}
 
 		this.currentAccountIndex = nextIndex;
-
-		const state: AccountRotationState = {
-			current_index: (nextIndex + 1) % this.accounts.length,
-			last_rotation: Date.now(),
-			total_accounts: this.accounts.length
-		};
-		await this.updateRotationState(state);
-
 		console.log(`Rotated to account ${this.currentAccountIndex}`);
 	}
 
@@ -570,7 +524,7 @@ export class AuthManager {
 					if (cachedToken && (cachedToken as CachedTokenData).refresh_token) {
 						this.accounts[i].refresh_token = (cachedToken as CachedTokenData).refresh_token as string;
 					}
-				} catch (e) {
+				} catch {
 					// Ignore KV errors here
 				}
 

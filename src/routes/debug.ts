@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { Env } from "../types";
 import { AuthManager } from "../auth";
-import { KV_ACCOUNT_ROTATION_KEY } from "../config";
+
 
 export const DebugRoute = new Hono<{ Bindings: Env }>();
 
@@ -16,10 +16,7 @@ DebugRoute.get("/cache", async (c) => {
 		const currentId = authManager.getCurrentAccountId();
 		const currentInfo = await authManager.getCachedTokenInfo();
 
-		let rotationState = null;
-		try {
-			rotationState = await c.env.QWEN_CLI_KV.get(KV_ACCOUNT_ROTATION_KEY, "json");
-		} catch {}
+
 
 		return c.json({
 			status: "success",
@@ -29,7 +26,7 @@ DebugRoute.get("/cache", async (c) => {
 				id: currentId,
 				index: authManager.getCurrentAccountIndex()
 			},
-			rotation_state: rotationState,
+
 			token_cache: currentInfo
 		});
 	} catch (error: unknown) {
