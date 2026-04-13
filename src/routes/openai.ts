@@ -4,6 +4,7 @@ import { AuthManager } from "../auth";
 import { getAllModelIds, DEFAULT_MODEL, isValidModel } from "../models";
 import { MULTI_ACCOUNT_CONFIG } from "../constants";
 import { OPENAI_MODEL_OWNER } from "../config";
+import { generateConversationId } from "../utils/conversation";
 
 export const OpenAIRoute = new Hono<{ Bindings: Env }>();
 
@@ -63,10 +64,12 @@ OpenAIRoute.get("/models/:modelId", async (c) => {
 /**
  * Internal helper to execute the fetch against Qwen's backend with retry rotation.
  */
-async function fetchWithRotation(authManager: AuthManager, reqBody: ChatCompletionRequest) {
+async function fetchWithRotation(authManager: AuthManager, reqBody: ChatCompletionRequest, conversationId?: string) {
 	let attempts = 0;
 	while (attempts < MULTI_ACCOUNT_CONFIG.MAX_ACCOUNT_RETRY_ATTEMPTS) {
-		await authManager.initializeAuth();
+		if (attempts > 0) {
+			await authManager.initializeAuth({ skipAccountRotation: true });
+		}
 
 		const resourceUrl = authManager.getCurrentResourceUrl();
 		const targetUrl = `https://${resourceUrl}/v1/chat/completions`;
@@ -99,6 +102,13 @@ async function fetchWithRotation(authManager: AuthManager, reqBody: ChatCompleti
 			
 			attempts++;
 			console.log(`Retrying request...`);
+
+			if (conversationId) {
+				const newAccountIndex = await authManager.getAccountForConversation(conversationId);
+				authManager.setCurrentAccount(newAccountIndex);
+			} else {
+				await authManager.rotateToNextAccount();
+			}
 			continue;
 		}
 
@@ -168,14 +178,25 @@ OpenAIRoute.post("/chat/completions", async (c) => {
 
 		// 2. Initialize Auth
 		const authManager = new AuthManager(c.env);
-		await authManager.initializeAuth();
+		await authManager.loadAccounts();
+
+		let conversationId: string | undefined;
+
+		if (authManager.isMultiAccount()) {
+			conversationId = await generateConversationId(body.messages);
+			const accountIndex = await authManager.getAccountForConversation(conversationId);
+			authManager.setCurrentAccount(accountIndex);
+			await authManager.initializeAuth({ skipAccountRotation: true });
+		} else {
+			await authManager.initializeAuth();
+		}
 
 		const accountId = authManager.getCurrentAccountId();
 
 		console.log(`Processing chat request using model: ${mappedModel} on account: ${accountId}`);
 
 		// 3. Execute Passthrough Request to Qwen
-		const qwenResponse = await fetchWithRotation(authManager, body);
+		const qwenResponse = await fetchWithRotation(authManager, body, conversationId);
 
 		// Handle underlying API errors
 		if (!qwenResponse.ok) {
@@ -227,6 +248,20 @@ OpenAIRoute.post("/chat/completions", async (c) => {
 	} catch (error: unknown) {
 		console.error("Chat completion error:", error);
 		const errorMessage = error instanceof Error ? error.message : String(error);
+
+		if (errorMessage.includes("Token refresh in progress")) {
+			return c.json(
+				{
+					error: {
+						message: "Token refresh in progress by another request. Please try again shortly.",
+						type: "rate_limit_error",
+						param: null,
+						code: "rate_limit_exceeded"
+					}
+				},
+				429
+			);
+		}
 
 		if (errorMessage.includes("All accounts are rate-limited")) {
 			return c.json(

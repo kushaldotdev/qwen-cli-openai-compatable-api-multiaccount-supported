@@ -5,11 +5,32 @@ import {
 	TOKEN_BUFFER_TIME,
 	KV_REFRESH_TOKEN_TTL_SECONDS,
 	KV_TOKEN_KEY,
-	KV_ACCOUNT_HEALTH_PREFIX
+	KV_ACCOUNT_HEALTH_PREFIX,
+	KV_CONV_PREFIX
 } from "./config";
 import { MULTI_ACCOUNT_CONFIG } from "./constants";
 
 // Auth-related interfaces
+export interface InitializeAuthOptions {
+	skipAccountRotation?: boolean;
+}
+
+export interface AuthFailure {
+	type: "rate_limit" | "network_error" | "server_error" | "invalid_credentials";
+	message: string;
+	retryable: boolean;
+	shouldMarkRateLimited: boolean;
+}
+
+export class AuthError extends Error {
+	public status?: number;
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "AuthError";
+		this.status = status;
+	}
+}
+
 interface TokenRefreshResponse {
 	access_token: string;
 	expires_in: number;
@@ -42,6 +63,7 @@ interface AccountHealthStatus {
 	is_rate_limited: boolean;
 	rate_limited_at?: number;
 	last_success?: number;
+	permanent?: boolean;
 }
 
 /**
@@ -147,11 +169,12 @@ export class AuthManager {
 	/**
 	 * Updates the health status for a specific account.
 	 */
-	private async updateAccountHealth(accountIndex: number, health: AccountHealthStatus): Promise<void> {
+	private async updateAccountHealth(accountIndex: number, health: AccountHealthStatus, ttlSeconds?: number): Promise<void> {
 		try {
 			const accountId = this.accountIds[accountIndex];
+			const effectiveTtl = ttlSeconds ?? Math.floor(MULTI_ACCOUNT_CONFIG.RATE_LIMIT_COOLDOWN_MS / 1000) + 60;
 			await this.env.QWEN_CLI_KV.put(`${KV_ACCOUNT_HEALTH_PREFIX}${accountId}`, JSON.stringify(health), {
-				expirationTtl: Math.floor(MULTI_ACCOUNT_CONFIG.RATE_LIMIT_COOLDOWN_MS / 1000) + 60
+				expirationTtl: effectiveTtl
 			});
 		} catch (error) {
 			console.error(`Failed to update health for account at index ${accountIndex}:`, error);
@@ -188,6 +211,11 @@ export class AuthManager {
 
 		if (!health.is_rate_limited || !health.rate_limited_at) {
 			return false;
+		}
+
+		// Permanent bans (e.g. revoked tokens) are never auto-cleared
+		if (health.permanent) {
+			return true;
 		}
 
 		const timeSinceRateLimit = Date.now() - health.rate_limited_at;
@@ -247,83 +275,213 @@ export class AuthManager {
 	}
 
 	/**
+	 * Gets or creates an account assignment for a conversation.
+	 * Ensures all requests in the same conversation use the same account.
+	 */
+	public async getAccountForConversation(conversationId: string): Promise<number> {
+		const cacheKey = `${KV_CONV_PREFIX}${conversationId}`;
+		
+		try {
+			const cached = await this.env.QWEN_CLI_KV.get(cacheKey, "json");
+			if (cached) {
+				const { accountIndex } = cached as { accountIndex: number; createdAt: number; };
+				
+				// Validate bounds in case configuration changed (Edge Case 9)
+				if (accountIndex >= 0 && accountIndex < this.accounts.length) {
+					const isRateLimited = await this.isAccountRateLimited(accountIndex);
+					if (!isRateLimited) {
+						console.log(`Reusing account ${accountIndex} for conversation ${conversationId}`);
+						return accountIndex;
+					}
+					console.log(`Previously assigned account ${accountIndex} is rate-limited, finding new one`);
+				} else {
+					console.log(`Previously assigned account ${accountIndex} is out of bounds, finding new one`);
+				}
+			}
+		} catch (error) {
+			console.log("Failed to read conversation mapping:", error);
+		}
+		
+		const availableAccount = await this.findAvailableAccount();
+		if (availableAccount === null) {
+			throw new Error("All accounts are rate-limited. Please try again later.");
+		}
+		
+		await this.env.QWEN_CLI_KV.put(
+			cacheKey, 
+			JSON.stringify({
+				accountIndex: availableAccount,
+				createdAt: Date.now()
+			}), 
+			{ expirationTtl: 3600 }
+		);
+		
+		console.log(`Assigned account ${availableAccount} to conversation ${conversationId}`);
+		return availableAccount;
+	}
+
+	/**
+	 * Sets the current account index explicitly.
+	 */
+	public setCurrentAccount(accountIndex: number): void {
+		if (accountIndex < 0 || accountIndex >= this.accounts.length) {
+			throw new Error(`Invalid account index: ${accountIndex}`);
+		}
+		this.currentAccountIndex = accountIndex;
+		console.log(`Current account set to index ${accountIndex}`);
+	}
+
+	/**
+	 * Attempts to acquire a refresh lock for an account.
+	 * Returns: true = lock acquired, false = lock held by another request, null = KV error (proceed anyway).
+	 */
+	private async acquireRefreshLock(accountIndex: number): Promise<boolean | null> {
+		const lockKey = `refresh_lock_${this.accountIds[accountIndex]}`;
+		const lockValue = Date.now().toString();
+		
+		try {
+			await this.env.QWEN_CLI_KV.put(lockKey, lockValue, {
+				expirationTtl: 10
+			});
+			
+			const existing = await this.env.QWEN_CLI_KV.get(lockKey);
+			return existing === lockValue;
+		} catch (error) {
+			console.error("Failed to acquire refresh lock (KV error), proceeding with refresh:", error);
+			return null; // KV error — proceed with refresh rather than blocking
+		}
+	}
+
+	private async releaseRefreshLock(accountIndex: number): Promise<void> {
+		try {
+			const lockKey = `refresh_lock_${this.accountIds[accountIndex]}`;
+			await this.env.QWEN_CLI_KV.delete(lockKey);
+		} catch (error) {
+			console.error("Failed to release refresh lock (non-fatal):", error);
+		}
+	}
+
+	private classifyAuthFailure(error: unknown): AuthFailure {
+		if (error instanceof AuthError) {
+			if (error.status === 429 || error.status === 503) {
+				return { type: "rate_limit", message: error.message, retryable: true, shouldMarkRateLimited: true };
+			}
+			if (error.status === 423) {
+				return { type: "rate_limit", message: error.message, retryable: true, shouldMarkRateLimited: false };
+			}
+			if (error.status === 401 || error.status === 403 || error.message.includes("invalid_grant")) {
+				return { type: "invalid_credentials", message: error.message, retryable: false, shouldMarkRateLimited: false };
+			}
+			if (error.status && error.status >= 500) {
+				return { type: "server_error", message: error.message, retryable: true, shouldMarkRateLimited: false };
+			}
+		}
+
+		const errorMessage = error instanceof Error ? error.message : String(error);
+		
+		if (errorMessage.includes("fetch") || errorMessage.includes("network") || errorMessage.includes("Timeout")) {
+			return { type: "network_error", message: errorMessage, retryable: true, shouldMarkRateLimited: false };
+		}
+		
+		return { type: "server_error", message: errorMessage, retryable: true, shouldMarkRateLimited: false };
+	}
+
+	/**
 	 * Initializes authentication using OAuth2 credentials with KV storage caching.
 	 */
-	public async initializeAuth(): Promise<void> {
+	public async initializeAuth(options?: InitializeAuthOptions): Promise<void> {
 		if (this.accounts.length === 0) {
 			await this.loadAccounts();
 		}
 
-		if (this.isMultiAccountMode) {
-			await this.rotateToNextAccount();
-		}
+		const maxAttempts = (this.isMultiAccountMode && !options?.skipAccountRotation) ? this.accounts.length : 1;
+		let attempts = 0;
 
-		try {
-			const accountId = this.accountIds[this.currentAccountIndex];
-			const cacheKey = `${KV_TOKEN_KEY}_${accountId}`;
-
-			let cachedTokenData: CachedTokenData | null = null;
-			try {
-				const cachedToken = await this.env.QWEN_CLI_KV.get(cacheKey, "json");
-				if (cachedToken) {
-					cachedTokenData = cachedToken as CachedTokenData;
-					console.log(`Found cached token for account ${this.currentAccountIndex} (${accountId})`);
-					
-					// IMPORTANT: Always restore the refresh token from KV if present, even if access token is expired,
-					// because the KV refresh token is the most up-to-date one.
-					if (cachedTokenData.refresh_token) {
-						this.accounts[this.currentAccountIndex].refresh_token = cachedTokenData.refresh_token;
-					}
+		while (attempts < maxAttempts) {
+			if (attempts === 0 && !options?.skipAccountRotation && this.isMultiAccountMode) {
+				await this.rotateToNextAccount();
+			} else if (attempts > 0 && this.isMultiAccountMode) {
+				const nextAccount = await this.findAvailableAccount();
+				if (nextAccount === null) {
+					throw new Error("All accounts are rate-limited. Please try again later.");
 				}
-			} catch (kvError) {
-				console.log("No cached token found in KV storage or KV error:", kvError);
+				this.setCurrentAccount(nextAccount);
 			}
 
-			if (cachedTokenData) {
-				const timeUntilExpiry = cachedTokenData.expiry_date - Date.now();
+			try {
+				const accountId = this.accountIds[this.currentAccountIndex];
+				const cacheKey = `${KV_TOKEN_KEY}_${accountId}`;
+
+				let cachedTokenData: CachedTokenData | null = null;
+				try {
+					const cachedToken = await this.env.QWEN_CLI_KV.get(cacheKey, "json");
+					if (cachedToken) {
+						cachedTokenData = cachedToken as CachedTokenData;
+						console.log(`Found cached token for account ${this.currentAccountIndex} (${accountId})`);
+						
+						// IMPORTANT: Always restore the refresh token from KV if present
+						if (cachedTokenData.refresh_token) {
+							this.accounts[this.currentAccountIndex].refresh_token = cachedTokenData.refresh_token;
+						}
+					}
+				} catch (kvError) {
+					console.log("No cached token found in KV storage or KV error:", kvError);
+				}
+
+				if (cachedTokenData) {
+					const timeUntilExpiry = cachedTokenData.expiry_date - Date.now();
+					if (timeUntilExpiry > TOKEN_BUFFER_TIME) {
+						this.accessToken = cachedTokenData.access_token;
+						console.log(`Using cached token, valid for ${Math.floor(timeUntilExpiry / 1000)} more seconds`);
+						return;
+					}
+					console.log("Cached token expired or expiring soon");
+				}
+
+				const oauth2Creds = this.accounts[this.currentAccountIndex];
+				const timeUntilExpiry = oauth2Creds.expiry_date - Date.now();
+
 				if (timeUntilExpiry > TOKEN_BUFFER_TIME) {
-					this.accessToken = cachedTokenData.access_token;
-					console.log(`Using cached token, valid for ${Math.floor(timeUntilExpiry / 1000)} more seconds`);
+					this.accessToken = oauth2Creds.access_token;
+					console.log(
+						`Original token for account ${this.currentAccountIndex} is valid for ${Math.floor(timeUntilExpiry / 1000)} more seconds`
+					);
+					await this.cacheTokenInKV(
+						oauth2Creds.access_token, 
+						oauth2Creds.expiry_date, 
+						this.currentAccountIndex, 
+						oauth2Creds.refresh_token
+					);
 					return;
 				}
-				console.log("Cached token expired or expiring soon");
-			}
 
-			const oauth2Creds = this.accounts[this.currentAccountIndex];
-			const timeUntilExpiry = oauth2Creds.expiry_date - Date.now();
-
-			if (timeUntilExpiry > TOKEN_BUFFER_TIME) {
-				this.accessToken = oauth2Creds.access_token;
-				console.log(
-					`Original token for account ${this.currentAccountIndex} is valid for ${Math.floor(timeUntilExpiry / 1000)} more seconds`
-				);
-				await this.cacheTokenInKV(
-					oauth2Creds.access_token, 
-					oauth2Creds.expiry_date, 
-					this.currentAccountIndex, 
-					oauth2Creds.refresh_token
-				);
+				console.log(`Refreshing token for account ${this.currentAccountIndex}...`);
+				await this.refreshAndCacheToken(oauth2Creds.refresh_token, this.currentAccountIndex);
 				return;
-			}
-
-			console.log(`Refreshing token for account ${this.currentAccountIndex}...`);
-			await this.refreshAndCacheToken(oauth2Creds.refresh_token, this.currentAccountIndex);
-		} catch (e: unknown) {
-			const errorMessage = e instanceof Error ? e.message : String(e);
-			console.error("Failed to initialize authentication:", e);
-
-			if (this.isMultiAccountMode) {
-				console.log("Marking current account as problematic and trying next account...");
-				await this.markAccountRateLimited(this.currentAccountIndex);
-
-				const nextAccount = await this.findAvailableAccount();
-				if (nextAccount !== null && nextAccount !== this.currentAccountIndex) {
-					this.currentAccountIndex = nextAccount;
-					return this.initializeAuth();
+			} catch (e: unknown) {
+				const failure = this.classifyAuthFailure(e);
+				console.error(`Auth attempt ${attempts + 1} failed (${failure.type}):`, failure.message);
+				
+				if (failure.shouldMarkRateLimited && this.isMultiAccountMode) {
+					await this.markAccountRateLimited(this.currentAccountIndex);
+				}
+				
+				if (!failure.retryable) {
+					const PERMANENT_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days (KV max practical TTL)
+					console.error(`Account ${this.currentAccountIndex} has a fatal error: ${failure.message}. Marking as rate-limited for 30 days to exclude from rotation.`);
+					await this.updateAccountHealth(this.currentAccountIndex, {
+						is_rate_limited: true,
+						rate_limited_at: Date.now(),
+						permanent: true
+					}, PERMANENT_TTL_SECONDS);
+				}
+				
+				attempts++;
+				
+				if (attempts >= maxAttempts) {
+					throw new Error(`Authentication failed after ${maxAttempts} attempts: ${failure.message}`);
 				}
 			}
-
-			throw new Error("Authentication failed: " + errorMessage);
 		}
 	}
 
@@ -331,45 +489,82 @@ export class AuthManager {
 	 * Refresh the OAuth token directly from Qwen and cache it in KV storage.
 	 */
 	public async refreshAndCacheToken(refreshToken: string, accountIndex: number): Promise<void> {
-		console.log(`Refreshing OAuth token for account ${accountIndex}...`);
-
-		// Qwen OAuth is a public client Flow, secret is not required.
-		const refreshResponse = await fetch(QWEN_OAUTH_REFRESH_URL, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/x-www-form-urlencoded",
-				Accept: "application/json"
-			},
-			body: new URLSearchParams({
-				client_id: QWEN_OAUTH_CLIENT_ID,
-				refresh_token: refreshToken,
-				grant_type: "refresh_token"
-			})
-		});
-
-		if (!refreshResponse.ok) {
-			const errorText = await refreshResponse.text();
-			console.error("Token refresh failed:", errorText);
-			throw new Error(`Token refresh failed: ${errorText}`);
+		const lockResult = await this.acquireRefreshLock(accountIndex);
+		
+		// lockResult: true = we got the lock, false = another request holds it, null = KV error
+		if (lockResult === false) {
+			// Another request is actively refreshing — wait and try to use their result
+			console.log(`Another request is refreshing account ${accountIndex}, waiting...`);
+			
+			await new Promise(resolve => setTimeout(resolve, 2000));
+			
+			try {
+				const accountId = this.accountIds[accountIndex];
+				const cacheKey = `${KV_TOKEN_KEY}_${accountId}`;
+				const cachedToken = await this.env.QWEN_CLI_KV.get(cacheKey, "json");
+				
+				if (cachedToken) {
+					const cached = cachedToken as CachedTokenData;
+					const timeUntilExpiry = cached.expiry_date - Date.now();
+					if (timeUntilExpiry > TOKEN_BUFFER_TIME) {
+						this.accessToken = cached.access_token;
+						console.log(`Using token refreshed by another request`);
+						return;
+					}
+				}
+			} catch (kvError) {
+				console.error("Failed to check for refreshed token after waiting:", kvError);
+			}
+			
+			throw new AuthError("Token refresh in progress by another request, please retry", 423);
+		}
+		
+		// lockResult === null means KV error — proceed with refresh anyway (best-effort)
+		if (lockResult === null) {
+			console.log(`KV lock unavailable for account ${accountIndex}, proceeding with refresh anyway`);
 		}
 
-		const refreshData = (await refreshResponse.json()) as TokenRefreshResponse;
-		this.accessToken = refreshData.access_token;
+		try {
+			console.log(`Refreshing OAuth token for account ${accountIndex}...`);
 
-		// Qwen might return a refreshed resource URL or new refresh token. Update in memory.
-		if (refreshData.resource_url) {
-			this.accounts[accountIndex].resource_url = refreshData.resource_url;
+			const refreshResponse = await fetch(QWEN_OAUTH_REFRESH_URL, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/x-www-form-urlencoded",
+					Accept: "application/json"
+				},
+				body: new URLSearchParams({
+					client_id: QWEN_OAUTH_CLIENT_ID,
+					refresh_token: refreshToken,
+					grant_type: "refresh_token"
+				})
+			});
+
+			if (!refreshResponse.ok) {
+				const errorText = await refreshResponse.text();
+				console.error("Token refresh failed:", errorText);
+				throw new AuthError(`Token refresh failed: ${errorText}`, refreshResponse.status);
+			}
+
+			const refreshData = (await refreshResponse.json()) as TokenRefreshResponse;
+			this.accessToken = refreshData.access_token;
+
+			if (refreshData.resource_url) {
+				this.accounts[accountIndex].resource_url = refreshData.resource_url;
+			}
+			if (refreshData.refresh_token) {
+				this.accounts[accountIndex].refresh_token = refreshData.refresh_token;
+			}
+
+			const expiryTime = Date.now() + refreshData.expires_in * 1000;
+
+			console.log(`Token refreshed successfully for account ${accountIndex}`);
+			console.log(`New token expires in ${refreshData.expires_in} seconds`);
+
+			await this.cacheTokenInKV(refreshData.access_token, expiryTime, accountIndex, refreshData.refresh_token);
+		} finally {
+			await this.releaseRefreshLock(accountIndex);
 		}
-		if (refreshData.refresh_token) {
-			this.accounts[accountIndex].refresh_token = refreshData.refresh_token;
-		}
-
-		const expiryTime = Date.now() + refreshData.expires_in * 1000;
-
-		console.log(`Token refreshed successfully for account ${accountIndex}`);
-		console.log(`New token expires in ${refreshData.expires_in} seconds`);
-
-		await this.cacheTokenInKV(refreshData.access_token, expiryTime, accountIndex, refreshData.refresh_token);
 	}
 
 	/**
@@ -531,7 +726,19 @@ export class AuthManager {
 				const currentRefreshToken = this.accounts[i].refresh_token;
 				await this.refreshAndCacheToken(currentRefreshToken, i);
 			} catch (error) {
-				console.error(`Failed to keep-alive account ${i}:`, error);
+				const accountId = this.accountIds[i] || "unknown";
+				const failure = this.classifyAuthFailure(error);
+				console.error(`Failed to keep-alive account index ${i} (${accountId}) (${failure.type}):`, failure.message);
+
+				if (!failure.retryable) {
+					const PERMANENT_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
+					console.error(`Account index ${i} (${accountId}) has a fatal error: ${failure.message}. Marking as rate-limited for 30 days.`);
+					await this.updateAccountHealth(i, {
+						is_rate_limited: true,
+						rate_limited_at: Date.now(),
+						permanent: true
+					}, PERMANENT_TTL_SECONDS);
+				}
 			}
 		}
 	}

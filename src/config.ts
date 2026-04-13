@@ -7,6 +7,7 @@ export const TOKEN_BUFFER_TIME = 5 * 60 * 1000; // 5 minutes in milliseconds
 export const KV_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days in seconds
 export const KV_TOKEN_KEY = "qwen_oauth_token_cache";
 export const KV_ACCOUNT_HEALTH_PREFIX = "account_health_";
+export const KV_CONV_PREFIX = "conv_account_";
 
 // --- OpenAI API Constants ---
 export const OPENAI_CHAT_COMPLETION_OBJECT = "chat.completion.chunk";
